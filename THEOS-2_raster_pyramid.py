@@ -25,6 +25,10 @@ def build_overviews(filepath, overview_levels=[2, 4, 8, 16, 32], resampling_meth
     """
     logger.info(f"Building overviews for {filepath} using levels {overview_levels} with {resampling_method} resampling...")
 
+    # Persist metadata that QGIS normally writes to a GDAL PAM sidecar.
+    # Setting this before opening the raster makes the intended output explicit.
+    gdal.SetConfigOption("GDAL_PAM_ENABLED", "YES")
+
     # Determine the target file path early to ensure it's available for logging in case of an error.
     if output_dir:
         # Create output directory if it doesn't exist
@@ -64,12 +68,27 @@ def build_overviews(filepath, overview_levels=[2, 4, 8, 16, 32], resampling_meth
             return
 
  
-        # Build overviews
-        ds.BuildOverviews(resampling_method, overview_levels)
+        # Build overviews. The read-only open makes GDAL store them in an external .ovr.
+        result = ds.BuildOverviews(resampling_method, overview_levels)
+        if result != gdal.CE_None:
+            raise RuntimeError(f"GDAL could not build overviews for {target_filepath}")
+
+        # QGIS commonly creates a .aux.xml after calculating raster statistics
+        # and histograms. Ask GDAL to calculate both so it writes the PAM file
+        # alongside the raster (for example, image.tif.aux.xml).
+        for band_number in range(1, ds.RasterCount + 1):
+            band = ds.GetRasterBand(band_number)
+            band.ComputeStatistics(approx_ok=1)
+            band.GetDefaultHistogram(force=1)
+
         ds = None # Close the dataset
 
  
-        logger.info(f"Successfully built overviews for {target_filepath}")
+        aux_xml_path = target_filepath + ".aux.xml"
+        if os.path.exists(aux_xml_path):
+            logger.info(f"Successfully built overviews and PAM metadata for {target_filepath}")
+        else:
+            logger.warning(f"GDAL did not create the expected PAM sidecar: {aux_xml_path}")
     except OSError as e:
         if e.winerror == 112: # Specifically check for "not enough space on the disk" error on Windows
             logger.error(f"Failed to process {target_filepath}: Not enough space on the disk. Please free up space and try again.")
