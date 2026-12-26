@@ -1,6 +1,7 @@
 import os
 import logging
 import shutil
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from osgeo import gdal, osr
 
@@ -8,10 +9,52 @@ from osgeo import gdal, osr
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s") # Set to INFO for more verbosity
 logger = logging.getLogger(__name__) # Logger for this script
 
+# Rasters supplied in either of the project UTM zones are already suitable for
+# the mosaic workflow.  Keep their original grid and do not run gdal.Warp.
+UTM_47N_48N_EPSG_CODES = {'32647', '32648'}
+
+
+def is_utm_47n_or_48n(srs):
+    """Return whether *srs* is WGS 84 / UTM zone 47N or 48N."""
+    if srs is None or not srs.IsProjected():
+        return False
+
+    epsg = srs.GetAuthorityCode(None)
+    if epsg in UTM_47N_48N_EPSG_CODES:
+        return True
+
+    # Fall back to the UTM zone fields for CRS definitions without an EPSG
+    # authority node.
+    return (
+        srs.GetAttrValue('PROJECTION') == 'Transverse_Mercator'
+        and srs.GetUTMZone() in (47, 48)
+        and srs.GetAttrValue('DATUM') == 'WGS_1984'
+    )
+
+
+def get_epsg_code(srs):
+    """Return an EPSG authority code, including for geographic CRS definitions."""
+    if srs is None:
+        return None
+
+    # Try to attach authority nodes when the WKT has a recognizable CRS but
+    # does not include an EPSG identifier at its root.
+    srs.AutoIdentifyEPSG()
+    authority_name = srs.GetAuthorityName(None)
+    epsg = srs.GetAuthorityCode(None)
+    if authority_name == 'EPSG' and epsg:
+        return epsg
+
+    if srs.IsGeographic() and srs.GetAuthorityName('GEOGCS') == 'EPSG':
+        return srs.GetAuthorityCode('GEOGCS')
+    return None
+
+
 def analyze_rasters(files):
     """Analyze rasters to determine projection and average resolution"""
     logger.info("Analyzing rasters to determine optimal mosaic parameters...")
     proj_counts = defaultdict(int) # Count occurrences of each EPSG code
+    resolutions_by_epsg = defaultdict(lambda: ([], []))
     x_res_list = [] # List to store x resolutions
     y_res_list = [] # List to store y resolutions
 
@@ -24,19 +67,22 @@ def analyze_rasters(files):
         # Projection
         srs = osr.SpatialReference() # Create spatial reference object
         srs.ImportFromWkt(ds.GetProjection()) # Import projection from the dataset
-        if srs.IsProjected(): # Check if the projection is projected
-            epsg = srs.GetAuthorityCode(None) # Get EPSG code
+        epsg = get_epsg_code(srs)
+        if epsg:
             proj_counts[epsg] += 1 # Increment count for this EPSG code
 
         # Resolution 
         gt = ds.GetGeoTransform() # Get geo-transform
         x_res_list.append(abs(gt[1])) # Pixel width
         y_res_list.append(abs(gt[5])) # Pixel height (usually negative, so take abs)
+        if epsg:
+            resolutions_by_epsg[epsg][0].append(abs(gt[1]))
+            resolutions_by_epsg[epsg][1].append(abs(gt[5]))
         ds = None # Close the dataset
 
     # Most common projection
     if not proj_counts:
-        logger.warning("No projections found. Defaulting to EPSG:4326")
+        logger.warning("No recognized EPSG codes found. Defaulting to EPSG:4326")
         target_epsg = "EPSG:4326"
 
     else:
@@ -48,8 +94,10 @@ def analyze_rasters(files):
     if not x_res_list or not y_res_list: # Check if resolution lists are empty
         logger.error("Could not determine average resolution from any input files.") # Log an error
         return target_epsg, None, None # Indicate failure to calculate resolution
-    avg_x_res = sum(x_res_list) / float(len(x_res_list)) # division by float to ensure float result
-    avg_y_res = sum(y_res_list) / float(len(y_res_list)) # Use float for division to ensure float result
+    target_code = target_epsg.split(':', 1)[1]
+    target_x_res, target_y_res = resolutions_by_epsg.get(target_code, (x_res_list, y_res_list))
+    avg_x_res = sum(target_x_res) / float(len(target_x_res))
+    avg_y_res = sum(target_y_res) / float(len(target_y_res))
 
     logger.info(f"Target EPSG: {target_epsg}, Avg Res: {avg_x_res}, {avg_y_res}") # Log the results
     return target_epsg, avg_x_res, avg_y_res # Return the results
@@ -124,7 +172,7 @@ def build_overviews(filepath, overview_levels=[2, 4, 8, 16, 32], resampling_meth
     logger.info(f"Building overviews for {filepath} using levels {overview_levels} with {resampling_method} resampling...")
     try:
         # Perform Raster Pyramid with Internal Pyramid
-        ds = gdal.Open(filepath, gdal.GA_ReadOnly) # Open the file in ovr for open file in ArcGIS
+        ds = gdal.Open(filepath, gdal.GA_Update) # Buit-in Raster Pyramid
         if ds is None: # Check if the file was opened successfully
             logger.error(f"Cannot open {filepath} to build overviews.") # Log an error
             return # Exit the function
@@ -136,6 +184,48 @@ def build_overviews(filepath, overview_levels=[2, 4, 8, 16, 32], resampling_meth
         logger.info(f"Successfully built overviews for {filepath}") # Log success
     except Exception as e: # Catch any exceptions
         logger.error(f"Failed to build overviews for {filepath}: {e}") # Log the error
+
+
+def generate_qgis_aux_xml(filepath):
+    """Write a GDAL PAM sidecar containing per-band raster statistics."""
+    logger.info(f"Generating QGIS/GDAL auxiliary metadata for {filepath}...")
+    ds = gdal.Open(filepath, gdal.GA_ReadOnly)
+    if ds is None:
+        logger.error(f"Cannot open {filepath} to generate auxiliary metadata.")
+        return
+
+    pam_dataset = ET.Element("PAMDataset")
+    try:
+        for band_number in range(1, ds.RasterCount + 1):
+            band = ds.GetRasterBand(band_number)
+            if band is None:
+                continue
+
+            statistics = band.ComputeStatistics(False)
+            if not statistics or len(statistics) < 4:
+                logger.warning(f"Could not calculate statistics for band {band_number} of {filepath}.")
+                continue
+
+            band_node = ET.SubElement(pam_dataset, "PAMRasterBand", band=str(band_number))
+            metadata = ET.SubElement(band_node, "Metadata")
+            for name, value in zip(
+                ("STATISTICS_MINIMUM", "STATISTICS_MAXIMUM", "STATISTICS_MEAN", "STATISTICS_STDDEV"),
+                statistics[:4],
+            ):
+                ET.SubElement(metadata, "MDI", key=name).text = format(float(value), ".15g")
+            ET.SubElement(metadata, "MDI", key="STATISTICS_APPROXIMATE").text = "NO"
+
+        ds = None
+        if len(pam_dataset):
+            xml_path = filepath + ".aux.xml"
+            ET.indent(pam_dataset, space="  ")
+            ET.ElementTree(pam_dataset).write(xml_path, encoding="UTF-8", xml_declaration=True)
+            logger.info(f"QGIS/GDAL auxiliary metadata saved to: {xml_path}")
+        else:
+            logger.warning(f"No band statistics were available; no auxiliary XML was written for {filepath}.")
+    except Exception as e:
+        ds = None
+        logger.error(f"Failed to generate auxiliary XML for {filepath}: {e}")
 
 def find_raster_files(directory):
     """Return GeoTIFF files directly inside *directory*, case-insensitively."""
@@ -173,7 +263,7 @@ def build_mosaic_filename(raster_files, directory_name, multiple_mosaics):
 
 def main():
     # Configure input and output directories/paths
-    root_dir = r'Raster_Pyramid_Output' # This is now the parent directory containing subfolders
+    root_dir = r'Raw_Raster' # This is now the parent directory containing subfolders
     output_dir = r'Raster_Mosaic' # Output directory for mosaics
 
     if not os.path.isdir(root_dir):
@@ -240,7 +330,7 @@ def main():
 
                 srs = osr.SpatialReference()
                 srs.ImportFromWkt(ds.GetProjection())
-                source_epsg = srs.GetAuthorityCode(None)
+                source_epsg = get_epsg_code(srs)
                 source_band = ds.GetRasterBand(1)
                 if source_band is None:
                     logger.warning(f"Cannot read the first band of {raster_file}. Skipping.")
@@ -251,10 +341,17 @@ def main():
                 source_nodata_values = get_nodata_values(ds, raster_file)
                 ds = None
 
-                # Reprojection is unnecessary only when this raster already
-                # uses the target CRS selected for the current mosaic.
-                if f"EPSG:{source_epsg}" == target_epsg:
-                    logger.info(f"{os.path.basename(raster_file)} is already in {target_epsg}; skipping reprojection.")
+                # UTM zone 47N and 48N inputs are already in the project's
+                # required source CRS, so preserve them without reprojection.
+                # Other rasters can still bypass gdal.Warp when they already
+                # match the selected target CRS.
+                source_is_project_utm = is_utm_47n_or_48n(srs)
+                if source_is_project_utm or f"EPSG:{source_epsg}" == target_epsg:
+                    logger.info(
+                        f"{os.path.basename(raster_file)} is already in "
+                        f"{'UTM zone 47N/48N' if source_is_project_utm else target_epsg}; "
+                        "skipping reprojection."
+                    )
                     all_reprojected.append(raster_file)
                     continue
 
@@ -319,6 +416,8 @@ def main():
             resampleAlg='nearest', # 'nearest' is correct for BuildVRTOptions
             addAlpha=False, # Do not add alpha band
             separate=False, # Do not separate bands
+            # Zone 47N and 48N inputs intentionally retain their native CRS.
+            allowProjectionDifference=True,
         )
         shared_nodata_values = common_nodata_values(all_reprojected)
         if shared_nodata_values is not None:
@@ -361,6 +460,9 @@ def main():
 
         # Build overviews for the final mosaic
         build_overviews(final_output_path) # Build overviews for the final mosaic
+
+        # Write per-band statistics for QGIS/GDAL in an auxiliary XML sidecar.
+        generate_qgis_aux_xml(final_output_path)
 
         # Clean up temporary files for the current directory
         if os.path.exists(final_output_path): # Check if the final output was created successfully
