@@ -20,8 +20,9 @@ Dependencies:
 
 Outputs:
     Each DEM receives an output folder preserving its input subfolder path. The
-    folder contains the Strahler order raster, its Shapefile components, and a
-    ``working`` subfolder with intermediate rasters.
+    folder contains the Strahler order raster, its Shapefile components
+    (including ``.prj`` and ``.cpg`` sidecars), and a ``working`` subfolder
+    with intermediate rasters.
 """
 
 from pathlib import Path  # Provides cross-platform path handling and recursive file search.
@@ -173,6 +174,10 @@ def process_dem(source_path, wbt):  # Runs the full hydrology workflow for one i
     wbt.raster_streams_to_vector(  # Convert ordered stream raster cells into polyline features.
         streams=str(strahler_raster.resolve()), d8_pntr=str(d8_pointer.resolve()), output=str(stream_shapefile.resolve())  # Follow D8 connectivity when tracing lines.
     )  # Finish Shapefile line export.
+    stream_shapefile.with_suffix(".prj").write_text(  # Add the CRS sidecar because WhiteboxTools may omit it.
+        target_crs.to_wkt(version="WKT1_ESRI") + "\n", encoding="utf-8"  # Write the selected UTM CRS in the Shapefile-compatible ESRI WKT form.
+    )  # Finish writing the projection sidecar.
+    stream_shapefile.with_suffix(".cpg").write_text("UTF-8\n", encoding="ascii")  # Declare UTF-8 encoding for Shapefile attribute text.
 
     print(f"Completed: {source_path}")  # Report successful processing of the source DEM.
     print(f"  UTM CRS: {target_crs.to_string()}")  # Report the UTM CRS selected for this DEM.
