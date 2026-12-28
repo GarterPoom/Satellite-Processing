@@ -32,6 +32,7 @@ LOG = logging.getLogger("d8")  # module-level logger
 
 OUT_NODATA = -1.0  # value written for flats, pits and NoData cells
 BLOCK = 512  # internal GeoTIFF tile size; tile sizes are multiples of it
+MIN_DEM_SIZE = 3  # DEMs with fewer rows or columns are skipped; D8 needs a full 3x3 neighbourhood
 
 # Edit these paths for your data. Command-line paths override these defaults.
 DEM_DIRECTORY = Path(r"FABDEM_200_DIV")
@@ -413,12 +414,15 @@ def writer_loop(result_q: "queue.Queue", abort: threading.Event, errors: List[Ba
 def write_direction_shapefile(raster_path: str, shapefile_path: str) -> int:
     """Write each valid direction cell as a LineString to an ESRI Shapefile.
 
+    The shapefile is created only when the first feature is ready, so a raster
+    without any valid direction leaves no shapefile (or sidecar files) behind.
+
     Args:
         raster_path: Flow-angle raster in radians counter-clockwise from East.
         shapefile_path: Destination path ending in ``.shp``.
 
     Returns:
-        Number of direction features written.
+        Number of direction features written; 0 means no shapefile was created.
     """
     schema = {"geometry": "LineString", "properties": {"row": "int", "col": "int", "ang_rad": "float", "az_deg": "float"}}  # define compact Shapefile-safe fields
     feature_count = 0  # count written direction lines
@@ -430,7 +434,8 @@ def write_direction_shapefile(raster_path: str, shapefile_path: str) -> int:
         vector_options = {"driver": "ESRI Shapefile", "schema": schema, "encoding": "UTF-8"}  # configure a LineString shapefile
         if src.crs is not None:  # preserve the raster coordinate reference system when available
             vector_options["crs_wkt"] = src.crs.to_wkt()  # store the coordinate system in the shapefile projection sidecar
-        with fiona.open(shapefile_path, "w", **vector_options) as sink:  # create the directional vector output
+        sink = None  # opened on the first write so an empty shapefile is never created
+        try:
             for _, window in src.block_windows(1):  # iterate blocks to keep raster memory use bounded
                 angles = src.read(1, window=window)  # read one block of radians
                 valid_cells = np.argwhere(np.isfinite(angles) & (angles >= 0.0))  # select cells with valid flow directions
@@ -448,10 +453,19 @@ def write_direction_shapefile(raster_path: str, shapefile_path: str) -> int:
                     batch.append(feature)  # add this direction line to the write buffer
                     feature_count += 1  # keep the feature count for logging
                     if len(batch) >= 10000:  # flush bounded batches for large rasters
+                        if sink is None:  # first features found
+                            sink = fiona.open(shapefile_path, "w", **vector_options)  # create the directional vector output
                         sink.writerecords(batch)  # write the buffered LineString features
                         batch.clear()  # release the completed feature batch
             if batch:  # write any features left in the final partial batch
+                if sink is None:  # small result that never filled a complete batch
+                    sink = fiona.open(shapefile_path, "w", **vector_options)  # create the directional vector output
                 sink.writerecords(batch)  # persist the last LineString features
+        finally:
+            if sink is not None:  # close the shapefile even when writing fails
+                sink.close()
+    if feature_count == 0:  # nothing was written, so no shapefile exists
+        return 0
     LOG.info("Direction LineString shapefile saved: %s (%d features)", shapefile_path, feature_count)  # log the shapefile path and feature count
     return feature_count  # return the number of generated flow lines
 
@@ -462,8 +476,13 @@ def write_direction_shapefile(raster_path: str, shapefile_path: str) -> int:
 def compute_d8(dem_path: str, d8_path: str,
                gpu_ids: Optional[Sequence[int]] = None, tile: Optional[int] = None,
                max_tile: int = 4096, gpu_mem_fraction: float = 0.8, queue_depth: int = 2,
-               drain_edges: bool = True, edge_drop: float = 0.01) -> None:
-    """Compute D8 flow directions for a DEM on the selected GPUs."""
+               drain_edges: bool = True, edge_drop: float = 0.01) -> bool:
+    """Compute D8 flow directions for a DEM on the selected GPUs.
+
+    Returns:
+        True if results were saved, False if the DEM was skipped because it is
+        too small or has no valid flow direction (no result files are kept).
+    """
     t0 = time.perf_counter()  # start total runtime before GPU and raster setup
     n_dev = cp.cuda.runtime.getDeviceCount()  # number of visible GPUs
     gpu_ids = list(range(n_dev)) if gpu_ids is None else list(gpu_ids)  # automatically use every visible GPU by default
@@ -475,6 +494,10 @@ def compute_d8(dem_path: str, d8_path: str,
 
     with rasterio.open(dem_path) as src:  # open the DEM for reading (metadata + tile reads)
         height, width = src.height, src.width  # raster size
+        if height < MIN_DEM_SIZE or width < MIN_DEM_SIZE:  # too small for a D8 neighbourhood
+            LOG.warning("Skipped: DEM is too small (%dx%d cells, minimum %dx%d): %s",
+                        width, height, MIN_DEM_SIZE, MIN_DEM_SIZE, dem_path)
+            return False
         dx, dy = abs(src.transform.a), abs(src.transform.e)  # cell sizes in CRS units
         nodata = src.nodata  # DEM NoData value (may be None)
         if src.crs is not None and src.crs.is_geographic:
@@ -527,7 +550,10 @@ def compute_d8(dem_path: str, d8_path: str,
         LOG.error("Processing failed after %02d hours %02d minutes %02d seconds", hours, minutes, seconds)  # save failure duration in the run log
         raise errors[0]
     d8_shapefile = str(Path(d8_path).with_suffix(".shp"))  # place D8 direction lines beside its raster
-    write_direction_shapefile(d8_path, d8_shapefile)  # export valid D8 cells as ordered flow lines
+    if write_direction_shapefile(d8_path, d8_shapefile) == 0:  # export flow lines; 0 means no valid D8 cell
+        Path(d8_path).unlink()  # remove the D8 raster because it contains only NoData
+        LOG.warning("Skipped: DEM has no valid flow direction, no results kept: %s", dem_path)
+        return False
     elapsed = time.perf_counter() - t0  # calculate elapsed processing seconds
     hours, remainder = divmod(int(elapsed), 3600)  # separate whole hours from the remainder
     minutes, seconds = divmod(remainder, 60)  # separate minutes and seconds
@@ -535,6 +561,7 @@ def compute_d8(dem_path: str, d8_path: str,
     LOG.info("D8 line shapefile saved: %s", d8_shapefile)  # log the saved D8 vector path
     LOG.info("Elapsed time: %02d hours %02d minutes %02d seconds (tiles per GPU: %s)", hours, minutes, seconds,
              {w.device_id: w.tiles_done for w in workers})  # report runtime and GPU workload
+    return True  # results were saved
 
 
 def main() -> None:
@@ -577,6 +604,7 @@ def main() -> None:
         else:  # resolve the configured filename(s) against DEM_DIRECTORY
             configured_names = [DEM_FILENAME] if isinstance(DEM_FILENAME, str) else DEM_FILENAME
             dem_paths = [str(Path(name) if Path(name).is_absolute() else DEM_DIRECTORY / name) for name in configured_names]
+    skipped = []  # DEMs that are too small or have no valid flow direction
     failures = []  # retain failed input details while processing the remaining files
     for index, dem_path in enumerate(dem_paths, start=1):  # run each DEM as a separate output set
         dem_stem = Path(dem_path).stem  # derive names from the current source file
@@ -600,11 +628,17 @@ def main() -> None:
         LOG.info("Processing DEM %d of %d: %s", index, len(dem_paths), dem_path)  # record the current input path
         LOG.info("Run log saved: %s", log_path)  # record this DEM's log file
         try:  # continue processing later files when one DEM fails
-            compute_d8(dem_path, d8_path, a.gpus, a.tile, a.max_tile, a.gpu_mem_fraction,
-                       a.queue_depth, not a.no_drain_edges, a.edge_drop)  # run D8 for this DEM
+            saved = compute_d8(dem_path, d8_path, a.gpus, a.tile, a.max_tile, a.gpu_mem_fraction,
+                               a.queue_depth, not a.no_drain_edges, a.edge_drop)  # run D8 for this DEM
+            if not saved:  # a skipped DEM is not a failure
+                skipped.append(dem_path)
         except Exception as exc:  # record this failure and continue with remaining input DEMs
             LOG.exception("Failed to process DEM %s", dem_path)  # save error details and traceback to this DEM's log
             failures.append((dem_path, exc))  # retain the failure for the final status
+    LOG.info("Finished %d DEM(s): %d saved, %d skipped, %d failed", len(dem_paths),
+             len(dem_paths) - len(skipped) - len(failures), len(skipped), len(failures))  # summarize the batch
+    if skipped:  # name the DEMs that produced no results
+        LOG.info("Skipped DEMs: %s", ", ".join(skipped))
     if failures:  # report incomplete batches after attempting every input
         failed_paths = ", ".join(path for path, _ in failures)  # format failed input paths for the final message
         raise RuntimeError(f"Failed to process {len(failures)} of {len(dem_paths)} DEMs: {failed_paths}")  # return an error status when any DEM failed
